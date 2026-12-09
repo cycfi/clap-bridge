@@ -16,13 +16,53 @@
 namespace cycfi::clap_bridge::test
 {
    ////////////////////////////////////////////////////////////////////////////
-   // The least of a CLAP host: no extensions, requests ignored.
+   // The least of a CLAP host: it counts what plugins ask of it.
    ////////////////////////////////////////////////////////////////////////////
+   struct host_calls
+   {
+      int   flushes = 0;
+      int   rescans = 0;
+      int   resizes = 0;
+      uint32_t width = 0, height = 0;
+   };
+
+   inline host_calls& calls()
+   {
+      static host_calls c;
+      return c;
+   }
+
    inline clap_host_t const* host()
    {
+      static clap_host_params_t const params = {
+         [](clap_host_t const*, clap_param_rescan_flags)
+         { ++calls().rescans; }
+       , [](clap_host_t const*, clap_id, clap_param_clear_flags) {}
+       , [](clap_host_t const*) { ++calls().flushes; }
+      };
+      static clap_host_gui_t const gui = {
+         [](clap_host_t const*) {}
+       , [](clap_host_t const*, uint32_t w, uint32_t h)
+         {
+            ++calls().resizes;
+            calls().width = w;
+            calls().height = h;
+            return true;
+         }
+       , [](clap_host_t const*) { return false; }
+       , [](clap_host_t const*) { return false; }
+       , [](clap_host_t const*, bool) {}
+      };
       static clap_host_t const h = {
          CLAP_VERSION_INIT, nullptr, "clap-bridge test", "cycfi", "", "1.0"
-       , [](clap_host_t const*, char const*) -> void const* { return nullptr; }
+       , [](clap_host_t const*, char const* id) -> void const*
+         {
+            if (!std::strcmp(id, CLAP_EXT_PARAMS))
+               return &params;
+            if (!std::strcmp(id, CLAP_EXT_GUI))
+               return &gui;
+            return nullptr;
+         }
        , [](clap_host_t const*) {}
        , [](clap_host_t const*) {}
        , [](clap_host_t const*) {}
@@ -61,32 +101,107 @@ namespace cycfi::clap_bridge::test
    ////////////////////////////////////////////////////////////////////////////
    // Events in a block, in time order.
    ////////////////////////////////////////////////////////////////////////////
+   union any_event
+   {
+      clap_event_header_t        header;
+      clap_event_midi_t          midi;
+      clap_event_param_value_t   param;
+      clap_event_param_gesture_t gesture;
+   };
+
    struct event_list
    {
-      std::vector<clap_event_midi_t> midi;
-      clap_input_events_t           list = {
+      std::vector<any_event>     events;
+      clap_input_events_t        list = {
          this
        , [](clap_input_events_t const* l) -> uint32_t
          {
             auto self = static_cast<event_list const*>(l->ctx);
-            return uint32_t(self->midi.size());
+            return uint32_t(self->events.size());
          }
        , [](clap_input_events_t const* l, uint32_t i)
             -> clap_event_header_t const*
          {
-            return &static_cast<event_list const*>(l->ctx)->midi[i].header;
+            auto self = static_cast<event_list const*>(l->ctx);
+            return &self->events[i].header;
          }
       };
 
-      void add(uint32_t time, uint8_t a, uint8_t b, uint8_t c)
+      void midi(uint32_t time, uint8_t a, uint8_t b, uint8_t c)
       {
-         clap_event_midi_t e = {};
-         e.header = {sizeof(e), time, CLAP_CORE_EVENT_SPACE_ID
+         any_event e = {};
+         e.midi.header = {sizeof(e.midi), time, CLAP_CORE_EVENT_SPACE_ID
           , CLAP_EVENT_MIDI, 0};
-         e.port_index = 0;
-         e.data[0] = a; e.data[1] = b; e.data[2] = c;
-         midi.push_back(e);
+         e.midi.data[0] = a; e.midi.data[1] = b; e.midi.data[2] = c;
+         events.push_back(e);
       }
+
+      void param(uint32_t time, clap_id id, double value)
+      {
+         any_event e = {};
+         e.param.header = {sizeof(e.param), time, CLAP_CORE_EVENT_SPACE_ID
+          , CLAP_EVENT_PARAM_VALUE, 0};
+         e.param.param_id = id;
+         e.param.note_id = -1;
+         e.param.port_index = -1;
+         e.param.channel = -1;
+         e.param.key = -1;
+         e.param.value = value;
+         events.push_back(e);
+      }
+   };
+
+   // Events a plugin gives, kept.
+   struct event_sink
+   {
+      std::vector<any_event>     events;
+      clap_output_events_t       list = {
+         this
+       , [](clap_output_events_t const* l, clap_event_header_t const* h)
+         {
+            any_event e = {};
+            std::memcpy(&e, h, std::min<std::size_t>(h->size, sizeof(e)));
+            static_cast<event_sink*>(l->ctx)->events.push_back(e);
+            return true;
+         }
+      };
+   };
+
+   ////////////////////////////////////////////////////////////////////////////
+   // State in memory.
+   ////////////////////////////////////////////////////////////////////////////
+   struct ostream
+   {
+      std::vector<char>          bytes;
+      clap_ostream_t             stream = {
+         this
+       , [](clap_ostream_t const* s, void const* buf, uint64_t n) -> int64_t
+         {
+            auto& b = static_cast<ostream*>(s->ctx)->bytes;
+            auto p = static_cast<char const*>(buf);
+            b.insert(b.end(), p, p + n);
+            return int64_t(n);
+         }
+      };
+   };
+
+   // Reads in small pieces, as a host may.
+   struct istream
+   {
+      std::vector<char>          bytes;
+      std::size_t                pos = 0;
+      clap_istream_t             stream = {
+         this
+       , [](clap_istream_t const* s, void* buf, uint64_t n) -> int64_t
+         {
+            auto& self = *static_cast<istream*>(s->ctx);
+            auto const k = std::min<std::size_t>({std::size_t(n), 100
+             , self.bytes.size() - self.pos});
+            std::memcpy(buf, self.bytes.data() + self.pos, k);
+            self.pos += k;
+            return int64_t(k);
+         }
+      };
    };
 
    ////////////////////////////////////////////////////////////////////////////
@@ -136,7 +251,14 @@ namespace cycfi::clap_bridge::test
       std::vector<std::vector<float>>& in() { return _in; }
       std::vector<std::vector<float>> const& out() const { return _out; }
 
-      bool run(event_list const* events = nullptr)
+      template <typename T>
+      T const* ext(char const* id) const
+      {
+         return static_cast<T const*>(_p->get_extension(_p, id));
+      }
+
+      bool run(event_list const* events = nullptr
+       , event_sink* sink = nullptr)
       {
          std::vector<float*> ip, op;
          for (auto& c : _in)
@@ -149,11 +271,7 @@ namespace cycfi::clap_bridge::test
           , uint32_t(op.size()), 0, 0};
 
          static event_list const none;
-         static clap_output_events_t const out_events = {
-            nullptr
-          , [](clap_output_events_t const*, clap_event_header_t const*)
-            { return true; }
-         };
+         event_sink drop;
 
          clap_process_t proc = {};
          proc.steady_time = _time;
@@ -163,7 +281,7 @@ namespace cycfi::clap_bridge::test
          proc.audio_outputs = op.empty()? nullptr : &ob;
          proc.audio_outputs_count = op.empty()? 0 : 1;
          proc.in_events = events? &events->list : &none.list;
-         proc.out_events = &out_events;
+         proc.out_events = sink? &sink->list : &drop.list;
          _time += _frames;
          return _p->process(_p, &proc) != CLAP_PROCESS_ERROR;
       }

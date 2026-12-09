@@ -25,11 +25,16 @@ endif()
 ###############################################################################
 # Audio Units as CLAP plugins
 if(APPLE)
-   add_library(clap_bridge_au STATIC au/src/au.cpp au/src/au_plugin.cpp)
+   enable_language(OBJCXX)
+   add_library(clap_bridge_au STATIC
+      au/src/au.cpp au/src/au_plugin.cpp au/src/au_gui.mm)
    target_include_directories(clap_bridge_au PUBLIC
       ${CMAKE_CURRENT_SOURCE_DIR}/au/include)
+   target_compile_options(clap_bridge_au PRIVATE
+      $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
    target_link_libraries(clap_bridge_au PUBLIC clap
-      "-framework AudioToolbox" "-framework CoreFoundation")
+      "-framework AudioToolbox" "-framework CoreFoundation"
+      "-framework AppKit" "-framework CoreAudioKit")
 
    # The bridge as a .clap, for any CLAP host.
    add_library(clap_bridge_clap MODULE entry/entry.cpp)
@@ -62,4 +67,12 @@ if(CLAP_BRIDGE_BUILD_TESTS AND APPLE)
       BRIDGE_CLAP="$<TARGET_BUNDLE_DIR:clap_bridge_clap>")
    add_dependencies(test_au clap_bridge_clap)
    add_test(NAME test_au COMMAND test_au)
+
+   # The editors, apart: only the AU builds are loaded.
+   add_executable(test_au_gui test/au_gui.mm)
+   target_link_libraries(test_au_gui PRIVATE clap_bridge_au)
+   target_include_directories(test_au_gui PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/infra/include)
+   target_compile_options(test_au_gui PRIVATE -fobjc-arc)
+   add_test(NAME test_au_gui COMMAND test_au_gui)
 endif()

@@ -10,6 +10,7 @@
 #include <infra/catch.hpp>
 #include <clap_bridge/au.hpp>
 #include "runner.hpp"
+#include <CoreFoundation/CoreFoundation.h>
 #include <cmath>
 #include <cstring>
 
@@ -117,9 +118,9 @@ TEST_CASE("An instrument through the bridge plays as its CLAP build does")
    CHECK(notes->count(au.plugin(), true) == 1);
 
    event_list on;
-   on.add(10, 0x90, 60, 100);
+   on.midi(10, 0x90, 60, 100);
    event_list off;
-   off.add(100, 0x80, 60, 0);
+   off.midi(100, 0x80, 60, 0);
 
    float peak = 0;
    std::size_t differ = 0;
@@ -150,4 +151,174 @@ TEST_CASE("The bridge as a .clap gives the same factory")
    CHECK(f->get_plugin_count(f) == bridge::au::factory()->get_plugin_count(
       bridge::au::factory()));
    CHECK(!bridge::test::find(f, "QPlug Gain").empty());
+}
+
+namespace
+{
+   // The two plugins' parameters, one by one, and their values as text.
+   void same_parameters(runner& a, runner& b)
+   {
+      auto pa = a.ext<clap_plugin_params_t>(CLAP_EXT_PARAMS);
+      auto pb = b.ext<clap_plugin_params_t>(CLAP_EXT_PARAMS);
+      REQUIRE(pa);
+      REQUIRE(pb);
+      auto const n = pa->count(a.plugin());
+      REQUIRE(n > 0);
+      REQUIRE(n == pb->count(b.plugin()));
+
+      for (uint32_t i = 0; i != n; ++i)
+      {
+         clap_param_info_t ia, ib;
+         REQUIRE(pa->get_info(a.plugin(), i, &ia));
+         REQUIRE(pb->get_info(b.plugin(), i, &ib));
+         INFO(ib.name);
+         CHECK(ia.id == ib.id);
+         CHECK(std::string{ia.name} == ib.name);
+         CHECK(ia.min_value == ib.min_value);
+         CHECK(ia.max_value == ib.max_value);
+         CHECK(ia.default_value == ib.default_value);
+         // An AU says a parameter is an enum only by listing its value
+         // names, which clap-wrapper's units do not.
+         auto const mask = ~uint32_t(CLAP_PARAM_IS_ENUM);
+         CHECK((ia.flags & mask) == (ib.flags & mask));
+
+         double va, vb;
+         REQUIRE(pa->get_value(a.plugin(), ia.id, &va));
+         REQUIRE(pb->get_value(b.plugin(), ib.id, &vb));
+         CHECK(va == vb);
+
+         char ta[64], tb[64];
+         REQUIRE(pa->value_to_text(a.plugin(), ia.id, va, ta, sizeof(ta)));
+         REQUIRE(pb->value_to_text(b.plugin(), ib.id, vb, tb, sizeof(tb)));
+         CHECK(std::string{ta} == tb);
+
+         double back_a = 0, back_b = 0;
+         auto const ok_a = pa->text_to_value(a.plugin(), ia.id, ta, &back_a);
+         auto const ok_b = pb->text_to_value(b.plugin(), ib.id, tb, &back_b);
+         CHECK(ok_a == ok_b);
+         if (ok_a && ok_b)
+            CHECK(back_a == Approx(back_b).margin(0.05));
+      }
+   }
+
+   constexpr clap_id volume = 1;    // QPlug Gain's only parameter
+}
+
+TEST_CASE("Parameters through the bridge are the CLAP build's")
+{
+   auto f = bridge::au::factory();
+   for (auto name : {"QPlug Gain", "Dexter"})
+   {
+      runner au{f, bridge::test::find(f, name), sps, frames};
+      auto cf = clap_factory(name);
+      REQUIRE(cf);
+      runner clap{cf, bridge::test::find(cf, name), sps, frames};
+      REQUIRE(au.ok());
+      REQUIRE(clap.ok());
+      same_parameters(au, clap);
+   }
+}
+
+TEST_CASE("A parameter change sounds as it does in the CLAP build")
+{
+   auto f = bridge::au::factory();
+   runner au{f, bridge::test::find(f, "QPlug Gain"), sps, frames};
+   auto cf = clap_factory("QPlug Gain");
+   runner clap{cf, bridge::test::find(cf, "QPlug Gain"), sps, frames};
+   REQUIRE(au.ok());
+   REQUIRE(clap.ok());
+
+   event_list change;
+   change.param(100, volume, -12.0);
+
+   // Gain glides to its new level; by the last block it is there.
+   constexpr uint32_t blocks = 64;
+   float before = 0, after = 0;
+   std::size_t differ = 0;
+   for (uint32_t b = 0; b != blocks; ++b)
+   {
+      sine(au, b);
+      sine(clap, b);
+      auto e = b == 2? &change : nullptr;
+      REQUIRE(au.run(e));
+      REQUIRE(clap.run(e));
+      for (uint32_t i = 0; i != frames; ++i)
+      {
+         differ += std::abs(au.out()[0][i] - clap.out()[0][i]) > 1e-6f;
+         auto const x = std::abs(au.out()[0][i]);
+         if (b < 2)
+            before = std::max(before, x);
+         if (b == blocks - 1)
+            after = std::max(after, x);
+      }
+   }
+   CHECK(differ == 0);
+   CHECK(after == Approx(before * 0.2512f).epsilon(0.02));   // -12 dB
+
+   double v;
+   au.ext<clap_plugin_params_t>(CLAP_EXT_PARAMS)
+      ->get_value(au.plugin(), volume, &v);
+   CHECK(v == Approx(-12.0));
+}
+
+TEST_CASE("A state saved through the bridge loads back")
+{
+   // Apple's AUDelay: on every Mac, and its state is the AU SDK's own.
+   constexpr clap_id feedback = 2;
+   auto f = bridge::au::factory();
+   runner au{f, bridge::test::find(f, "AUDelay"), sps, frames};
+   REQUIRE(au.ok());
+   auto params = au.ext<clap_plugin_params_t>(CLAP_EXT_PARAMS);
+   auto state = au.ext<clap_plugin_state_t>(CLAP_EXT_STATE);
+   REQUIRE(params);
+   REQUIRE(state);
+
+   auto set = [&](double v)
+   {
+      event_list e;
+      e.param(0, feedback, v);
+      bridge::test::event_sink drop;
+      params->flush(au.plugin(), &e.list, &drop.list);
+   };
+   auto get = [&]
+   {
+      double v = 0;
+      params->get_value(au.plugin(), feedback, &v);
+      return v;
+   };
+
+   set(30.0);
+   CHECK(get() == Approx(30.0));
+   bridge::test::ostream saved;
+   REQUIRE(state->save(au.plugin(), &saved.stream));
+   REQUIRE(!saved.bytes.empty());
+
+   set(-20.0);
+   CHECK(get() == Approx(-20.0));
+
+   auto const rescans = bridge::test::calls().rescans;
+   auto const flushes = bridge::test::calls().flushes;
+   bridge::test::istream in{saved.bytes};
+   REQUIRE(state->load(au.plugin(), &in.stream));
+   CHECK(get() == Approx(30.0));
+   CHECK(bridge::test::calls().rescans == rescans + 1);
+
+   // The unit tells its listeners of the load; the host is asked to
+   // flush and hears the value with the next block.
+   CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
+   CHECK(bridge::test::calls().flushes > flushes);
+
+   bridge::test::event_sink sink;
+   REQUIRE(au.run(nullptr, &sink));
+   bool heard = false;
+   for (auto const& e : sink.events)
+   {
+      if (e.header.type == CLAP_EVENT_PARAM_VALUE
+         && e.param.param_id == feedback)
+         heard = e.param.value == Approx(30.0);
+   }
+   CHECK(heard);
+
+   bridge::test::istream bad{{'x', 'y', 'z'}};
+   CHECK(!state->load(au.plugin(), &bad.stream));
 }
