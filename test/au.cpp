@@ -322,3 +322,31 @@ TEST_CASE("A state saved through the bridge loads back")
    bridge::test::istream bad{{'x', 'y', 'z'}};
    CHECK(!state->load(au.plugin(), &bad.stream));
 }
+
+TEST_CASE("A bundle's factory lists the units in it")
+{
+   auto const components = std::filesystem::path{std::getenv("HOME")}
+      / "Library/Audio/Plug-Ins/Components";
+
+   auto gain = bridge::au::factory(components / "QPlug Gain.component");
+   REQUIRE(gain);
+   REQUIRE(gain->get_plugin_count(gain) == 1);
+   CHECK(std::string{gain->get_plugin_descriptor(gain, 0)->name}
+      == "QPlug Gain");
+   CHECK(bridge::au::factory(components / "QPlug Gain.component") == gain);
+
+   // Apple's own bundle holds many, AUDelay among them, and none of its
+   // file and codec components.
+   auto const system = std::filesystem::path{"/System/Library/Components"};
+   auto apple = bridge::au::factory(system / "CoreAudio.component");
+   REQUIRE(apple);
+   CHECK(apple->get_plugin_count(apple) > 5);
+   CHECK(!bridge::test::find(apple, "AUDelay").empty());
+   CHECK(bridge::test::find(apple, "QPlug Gain").empty());
+
+   runner delay{apple, bridge::test::find(apple, "AUDelay"), sps, frames};
+   CHECK(delay.ok());
+
+   CHECK(!bridge::au::factory(system / "AppleScript.component"));
+   CHECK(!bridge::au::factory("/nowhere/at/all.component"));
+}

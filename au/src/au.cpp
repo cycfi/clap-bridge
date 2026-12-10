@@ -8,7 +8,9 @@
 #include <AudioToolbox/AudioToolbox.h>
 #include <cctype>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -144,10 +146,140 @@ namespace cycfi::clap_bridge::au
       }
 
       clap_plugin_factory_t const the_factory = {count, descriptor, create};
+
+      // A code in an AudioComponents entry: four characters, or a number.
+      OSType code_of(CFTypeRef v)
+      {
+         if (v && CFGetTypeID(v) == CFStringGetTypeID())
+         {
+            auto const s = to_string(static_cast<CFStringRef>(v));
+            if (s.size() != 4)
+               return 0;
+            return OSType(std::uint8_t(s[0])) << 24
+               | OSType(std::uint8_t(s[1])) << 16
+               | OSType(std::uint8_t(s[2])) << 8
+               | OSType(std::uint8_t(s[3]));
+         }
+         SInt64 n = 0;
+         if (v && CFGetTypeID(v) == CFNumberGetTypeID()
+            && CFNumberGetValue(static_cast<CFNumberRef>(v)
+             , kCFNumberSInt64Type, &n))
+            return OSType(n);
+         return 0;
+      }
+
+      // The units a bundle's Info.plist lists, as descriptions.
+      std::vector<AudioComponentDescription> units_of(
+         std::filesystem::path const& bundle)
+      {
+         std::vector<AudioComponentDescription> units;
+         auto const path = bundle.string();
+         auto url = CFURLCreateFromFileSystemRepresentation(nullptr
+          , reinterpret_cast<UInt8 const*>(path.c_str())
+          , CFIndex(path.size()), true);
+         if (!url)
+            return units;
+         auto b = CFBundleCreate(nullptr, url);
+         CFRelease(url);
+         if (!b)
+            return units;
+
+         auto list = CFBundleGetValueForInfoDictionaryKey(b
+          , CFSTR("AudioComponents"));
+         if (list && CFGetTypeID(list) == CFArrayGetTypeID())
+         {
+            auto array = static_cast<CFArrayRef>(list);
+            for (CFIndex i = 0, n = CFArrayGetCount(array); i != n; ++i)
+            {
+               auto d = CFArrayGetValueAtIndex(array, i);
+               if (CFGetTypeID(d) != CFDictionaryGetTypeID())
+                  continue;
+               auto dict = static_cast<CFDictionaryRef>(d);
+               AudioComponentDescription u = {};
+               u.componentType = code_of(
+                  CFDictionaryGetValue(dict, CFSTR("type")));
+               u.componentSubType = code_of(
+                  CFDictionaryGetValue(dict, CFSTR("subtype")));
+               u.componentManufacturer = code_of(
+                  CFDictionaryGetValue(dict, CFSTR("manufacturer")));
+               units.push_back(u);
+            }
+         }
+         CFRelease(b);
+         return units;
+      }
+
+      // A factory of some of the entries. The CLAP factory comes first,
+      // so the functions find the rest from the pointer they are given.
+      struct bundle_factory
+      {
+         clap_plugin_factory_t      clap;
+         std::vector<entry*>        list;
+
+         static bundle_factory const& self(clap_plugin_factory_t const* f)
+         {
+            return *reinterpret_cast<bundle_factory const*>(f);
+         }
+      };
+
+      uint32_t bundle_count(clap_plugin_factory_t const* f)
+      {
+         return uint32_t(bundle_factory::self(f).list.size());
+      }
+
+      clap_plugin_descriptor_t const* bundle_descriptor(
+         clap_plugin_factory_t const* f, uint32_t i)
+      {
+         auto const& list = bundle_factory::self(f).list;
+         return i < list.size()? &list[i]->descriptor : nullptr;
+      }
+
+      clap_plugin_t const* bundle_create(clap_plugin_factory_t const* f
+       , clap_host_t const* host, char const* id)
+      {
+         for (auto e : bundle_factory::self(f).list)
+         {
+            if (e->id == id)
+               return make_plugin(host, &e->descriptor, e->component);
+         }
+         return nullptr;
+      }
    }
 
    clap_plugin_factory_t const* factory()
    {
       return &the_factory;
+   }
+
+   clap_plugin_factory_t const* factory(std::filesystem::path const& bundle)
+   {
+      static std::mutex mutex;
+      static std::map<std::string, std::unique_ptr<bundle_factory>> made;
+
+      std::error_code ec;
+      auto const key = std::filesystem::weakly_canonical(bundle, ec).string();
+      std::lock_guard<std::mutex> lock(mutex);
+      if (auto it = made.find(key); it != made.end())
+         return it->second? &it->second->clap : nullptr;
+
+      auto f = std::make_unique<bundle_factory>();
+      f->clap = {bundle_count, bundle_descriptor, bundle_create};
+      for (auto const& u : units_of(bundle))
+      {
+         for (auto& e : entries())
+         {
+            AudioComponentDescription d;
+            if (AudioComponentGetDescription(e->component, &d) == noErr
+               && d.componentType == u.componentType
+               && d.componentSubType == u.componentSubType
+               && d.componentManufacturer == u.componentManufacturer)
+               f->list.push_back(e.get());
+         }
+      }
+      if (f->list.empty())
+         f.reset();
+      auto& slot = made[key];
+      slot = std::move(f);
+      return slot? &slot->clap : nullptr;
    }
 }

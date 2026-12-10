@@ -7,6 +7,7 @@
 #define CLAP_BRIDGE_AU_HPP_DECEMBER_10_2026
 
 #include <clap/clap.h>
+#include <filesystem>
 
 namespace cycfi::clap_bridge::au
 {
@@ -23,6 +24,14 @@ namespace cycfi::clap_bridge::au
    // kept: a unit installed later is not seen until the next load.
    ////////////////////////////////////////////////////////////////////////////
    clap_plugin_factory_t const* factory();
+
+   ////////////////////////////////////////////////////////////////////////////
+   // The plugins of one .component bundle: those of the factory's units
+   // that the bundle's Info.plist lists, so a host can find, scan and keep
+   // AUs by file as it does .clap files. Null where the bundle lists none
+   // of them. Made once per bundle and kept.
+   ////////////////////////////////////////////////////////////////////////////
+   clap_plugin_factory_t const* factory(std::filesystem::path const& bundle);
 }
 
 #endif
